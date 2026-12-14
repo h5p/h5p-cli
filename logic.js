@@ -107,82 +107,117 @@ const getFileList = (folder) => {
 }
 
 /**
- * Find library references in content that are defined in libraries
- * @param {Object} content data from parsing content.json
- * @param {Set} libraries set of libraries to see if are defined in content
- * @returns {Set} returns a set of libraries found in content
+ * Visit the library options selected in content, including those nested in groups and lists.
+ *
+ * @param {Object} field H5P semantics field describing the value.
+ * @param {*} value Content value for this field.
+ * @param {function(Object): void} onLibrary Called with each selected subcontent object,
+ *   including its versioned library reference and params.
+ * @param {boolean} [flatten=true] Read a single-field group's value directly as its
+ *   child's value unless the group is marked as subcontent. Pass false for the root group.
  */
-const findLibrariesInContent = (content, libraries) => {
-  const used = new Set();
-
-  const visit = (value) => {
-    if (typeof value === 'string') {
-      const match = value.match(/^(.+) \d+\.\d+$/);
-      if (match && libraries.has(match[1])) {
-        used.add(match[1]);
+function visitSelectedSubcontent(field, value, onLibrary, flatten = true) {
+  if (value == null) return;
+  switch (field.type) {
+    case 'group':
+      if (field.fields.length === 1 && flatten && !field.isSubContent) {
+        visitSelectedSubcontent(field.fields[0], value, onLibrary);
       }
-      return;
+      else {
+        for (const name of Object.keys(value)) {
+          const child = field.fields.find(item => item.name === name);
+          if (child) {
+            visitSelectedSubcontent(child, value[name], onLibrary);
+          }
+        }
+      }
+      break;
+    case 'list':
+      if (Array.isArray(value)) {
+        for (const item of value.slice(0, field.max)) {
+          visitSelectedSubcontent(field.field, item, onLibrary);
+        }
+      }
+      break;
+    case 'library':
+      if (value.library && field.options.some(option => (option.name || option) === value.library)) {
+        onLibrary(value);
+      }
+      break;
+  }
+}
+
+const libraryReference = ({ machineName, majorVersion, minorVersion }) =>
+  `${machineName} ${majorVersion}.${minorVersion}`;
+
+/**
+ * Get dependency list and folders (libraries) needed for export.
+ *
+ * @param {string} mainReference Main library machine name, with or without version (e.g. "H5P.Text" or "H5P.Text 1.0")
+ * @param {Object} content Parsed content.json for the main library.
+ * @param {Object<string, string>} libraryDirs Installed folder names.
+ * @returns {{folders: Map<string, string>, dependencyLists: Object}} folders containing the libraries, and a list of
+ * the dependencies.
+ */
+const selectExportLibraries = (mainReference, content, libraryDirs) => {
+  const loaded = new Map();
+  const folders = new Map();
+  const seen = new Set();
+  const dependencyLists = {};
+
+  const load = (reference) => {
+    const folder = libraryDirs[reference];
+    if (!folder) throw new Error(`library ${reference} used by content is not installed`);
+    if (!loaded.has(folder)) {
+      const directory = `${config.folders.libraries}/${folder}`;
+      const library = JSON.parse(fs.readFileSync(`${directory}/library.json`, 'utf-8'));
+      loaded.set(folder, { library, directory, folder });
     }
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
+    return loaded.get(folder);
+  };
+
+  const visit = (dependency, type) => {
+    // Mark each library before descending to stop cycles. Track each type separately
+    // because a library used by the editor can also be required for playback.
+    const key = `${type}-${dependency.machineName}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    const { library, folder } = load(libraryReference(dependency));
+    const { machineName, majorVersion, minorVersion } = library;
+    folders.set(folder, `${machineName}-${majorVersion}.${minorVersion}`);
+    for (const childType of ['dynamic', 'preloaded', 'editor']) {
+      // A preload reached through an editor dependency is itself editor-only on this path.
+      const effectiveType = type === 'editor' && childType === 'preloaded' ? 'editor' : childType;
+      for (const child of library[`${childType}Dependencies`] || []) {
+        visit(child, effectiveType);
+      }
     }
-    if (value && typeof value === 'object') {
-      Object.values(value).forEach(visit);
+    // Add playback libraries after their dependencies. Editor-only libraries
+    // are already included in the folders collected for the archive.
+    if (type !== 'editor') {
+      const property = `${type}Dependencies`;
+      (dependencyLists[property] ??= []).push({ machineName, majorVersion, minorVersion });
     }
   };
 
-  visit(content);
-  return used;
-};
-
-/**
- * Select optional libraries used by this content (including their preloaded dependencies)
- * @param {Object} content data from parsing content.json
- * @param {Object} allLibraries all dependencies of the library specified in content
- * @param {Object} libraryDirs all installed libraries
- * @returns {Object} ibraries to include in the export and libraries referenced directly in content.json
- */
-const selectExportLibraries = (content, allLibraries, libraryDirs) => {
-  const byMachineName = new Map();
-
-  for (const [name, entry] of Object.entries(allLibraries)) {
-    if (entry.id || entry.optional) byMachineName.set(entry.id || name, { name, entry });
-  }
-
-  const knownOptional = new Set(Object.entries(allLibraries)
-    .filter(([, entry]) => entry.optional)
-    .map(([name, entry]) => entry.id || name));
-
-  const selected = new Set(Object.entries(allLibraries)
-    .filter(([, entry]) => entry.id && !entry.optional)
-    .map(([name]) => name));
-
-  const contentLibraries = findLibrariesInContent(content, knownOptional);
-  const pending = [...contentLibraries];
-
-  while (pending.length) {
-    const machineName = pending.pop();
-    const library = byMachineName.get(machineName);
-    if (!library) continue;
-    if (!library.entry.id) {
-      throw new Error(`library ${machineName} used by content is not installed`);
+  // Resolve selected subcontent first, then the dependencies declared by its parent.
+  const visitContent = (reference, params) => {
+    const entry = load(reference);
+    if (!entry.semantics) {
+      const file = `${entry.directory}/semantics.json`;
+      entry.semantics = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf-8')) : [];
     }
-    if (selected.has(library.name)) continue;
-    selected.add(library.name);
-    for (const dependency of library.entry.preloadedDependencies || []) {
-      if (!selected.has(dependency.machineName)) pending.push(dependency.machineName);
-    }
-  }
+    // The top-level params object is never flattened, even with a single field.
+    const root = { type: 'group', fields: entry.semantics };
+    visitSelectedSubcontent(root, params, child => {
+      visitContent(child.library, child.params);
+    }, false);
+    visit(entry.library, 'preloaded');
+  };
 
-  for (const name of selected) {
-    const entry = allLibraries[name];
-    if (!entry?.id || !libraryDirs[entry.id]) {
-      throw new Error(`library ${entry?.id || name} used by content is not installed`);
-    }
-  }
-
-  return { selected, contentLibraries };
+  visitContent(mainReference, content);
+  return { folders, dependencyLists };
 };
 
 module.exports = {
@@ -211,39 +246,31 @@ module.exports = {
   },
   // creates zip archive export file in the .h5p format
   export: async (library, folder) => {
+    const libraryDirs = await module.exports.parseLibraryFolders(true);
     const registry = await module.exports.getRegistry();
-    const libraryDirs = await module.exports.parseLibraryFolders();
-    const libFolder = libraryDirs[registry.regular[library].id];
+    const mainLibrary = registry.regular[library].id;
+    // Get path to temporary folder where export will be contained.
     const target = `${config.folders.temp}/${folder}`;
     fs.rmSync(target, { recursive: true, force: true });
     fs.mkdirSync(target);
     fs.cpSync(`content/${folder}`, `${target}/content`, { recursive: true });
+    // Copy everything from the content over to the tmp folder, but delete sessions.
     fs.renameSync(`${target}/content/h5p.json`, `${target}/h5p.json`);
     fs.rmSync(`${target}/content/sessions`, { recursive: true, force: true });
+    // Use the main library version recorded in h5p.json when available.
     const content = JSON.parse(fs.readFileSync(`${target}/content/content.json`, 'utf-8'));
-    const viewLibs = await module.exports.computeDependencies(library, 'view', null, libFolder);
-    const editLibs = await module.exports.computeDependencies(library, 'edit', null, libFolder);
-    const libs = {...viewLibs, ...editLibs};
-    const { selected, contentLibraries } = selectExportLibraries(content, libs, libraryDirs);
-    for (let item of selected) {
-      const folder = libraryDirs[libs[item].id];
-      fs.cpSync(`${config.folders.libraries}/${folder}`, `${target}/${folder}`, { recursive: true });
-    }
     const info = JSON.parse(fs.readFileSync(`${target}/h5p.json`, 'utf-8'));
-    const dependencies = new Map((info.preloadedDependencies || [])
-      .map(dependency => [dependency.machineName, dependency]));
-    for (const machineName of contentLibraries) {
-      const entry = Object.values(viewLibs).find(item => item.id === machineName);
-      if (entry) {
-        dependencies.set(machineName, {
-          machineName,
-          majorVersion: entry.version.major,
-          minorVersion: entry.version.minor
-        });
-      }
+    const main = info.preloadedDependencies?.find(item => item.machineName === mainLibrary);
+    // Get the dependencies needed for h5p.json, and the folders needed for the zip.
+    const { folders, dependencyLists } = selectExportLibraries(main ? libraryReference(main) : mainLibrary, content, libraryDirs);
+    // Copy the selected libraries into versioned folders and update the package metadata.
+    for (const [source, destination] of folders) {
+      fs.cpSync(`${config.folders.libraries}/${source}`, `${target}/${destination}`, { recursive: true });
     }
-    info.preloadedDependencies = [...dependencies.values()];
+    info.mainLibrary = mainLibrary;
+    Object.assign(info, dependencyLists);
     fs.writeFileSync(`${target}/h5p.json`, JSON.stringify(info));
+    // Apply the configured file filters while building the .h5p archive.
     const files = getFileList(target);
     const zip = new admZip();
     for (let item of files) {
@@ -726,7 +753,7 @@ module.exports = {
     fs.writeFileSync(contentFile, JSON.stringify(upgradedParams));
     module.exports.generateInfo(folder, library);
   },
-  parseLibraryFolders: async () => {
+  parseLibraryFolders: async (includeVersions = false) => {
     const registry = await module.exports.getRegistry();
     const output = {};
     const dirs = fs.readdirSync(config.folders.libraries);
@@ -738,6 +765,9 @@ module.exports = {
       const info = await module.exports.getFile(libraryFile, true);
       const id = info.machineName;
       output[id] = folder;
+      if (includeVersions) {
+        output[libraryReference(info)] = folder;
+      }
       if (!registry.reversed[id]) {
         registry.reversed[id] =
         {
