@@ -136,7 +136,7 @@ function init() {
 
       answers.license = license;
       process.stdout.write('\u000A');
-      return askQuestion(commandPrompts.confirm)
+      return askQuestion(commandPrompts.confirm(path.resolve(answers.name)));
     })
     .then(response => {
       const isValidInit =
@@ -172,8 +172,8 @@ const commandPrompts = {
   author: `,
   license: `
   license: (MIT) `,
-  confirm: `
-  About to write to ${path}.
+  confirm: destination => `
+  About to write to ${destination}.
   
   Is this ok? (yes)`
 };
